@@ -3,9 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: 'Full source SHA-1 (40 hex digits); blank = selected branch HEAD'
+        description: 'Full source SHA-1 (40 hex digits); defaults to the Six Stars pinned version'
         required: false
         type: string
+        default: 'a8a7716b530e49fed537c57711247c12fbbb903c'
       publish:
         description: 'Create a tagged release after every build passes'
         type: boolean
@@ -29,7 +30,7 @@ jobs:
         name: Resolve exact source and automatic release tag
         env:
           REQUESTED: ${{ inputs.source_sha }}
-          DEFAULT_SHA: ${{ github.sha }}
+          DEFAULT_SHA: 'a8a7716b530e49fed537c57711247c12fbbb903c'
         run: |
           set -euo pipefail
           sha="$REQUESTED"
