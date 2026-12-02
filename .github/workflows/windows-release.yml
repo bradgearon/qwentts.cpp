@@ -1,0 +1,249 @@
+name: Publish Windows binaries
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: 'Full source SHA-1 (40 hex digits); blank = selected branch HEAD'
+        required: false
+        type: string
+      publish:
+        description: 'Create a tagged release after every build passes'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      source: ${{ steps.pin.outputs.source }}
+      tag: ${{ steps.pin.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pin
+        name: Resolve exact source and automatic release tag
+        env:
+          REQUESTED: ${{ inputs.source_sha }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sha="$REQUESTED"
+          if [[ -z "$sha" ]]; then sha="$DEFAULT_SHA"; fi
+          if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Supply the full 40-character Git SHA-1." >&2
+            exit 1
+          fi
+          if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$sha"
+          fi
+          source="$(git rev-parse "$sha^{commit}")"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "tag=win-$source-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cpu
+            cuda: ''
+            architectures: ''
+          - backend: cuda12
+            cuda: '12.9.1'
+            architectures: '61-real;75-real;86-real;89-real;120-real;120-virtual'
+          - backend: cuda13
+            cuda: '13.2.0'
+            architectures: '75-real;86-real;89-real;120-real;120-virtual'
+          - backend: vulkan
+            cuda: ''
+            architectures: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.source }}
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install pinned CUDA toolkit
+        if: matrix.cuda != ''
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ matrix.cuda }}
+          method: local
+          sub-packages: '["nvcc","cudart","cudart_dev","cublas","cublas_dev","nvrtc","nvrtc_dev","visual_studio_integration"]'
+          log-file-suffix: '${{ matrix.backend }}.txt'
+      - name: Install pinned Vulkan SDK
+        if: matrix.backend == 'vulkan'
+        uses: jakoch/install-vulkan-sdk-action@v1.7.0
+        with:
+          vulkan_version: '1.4.304.1'
+          install_runtime: false
+      - name: Configure and build
+        shell: pwsh
+        env:
+          BACKEND: ${{ matrix.backend }}
+          CUDA_VERSION: ${{ matrix.cuda }}
+          ARCHITECTURES: ${{ matrix.architectures }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $flags = @(
+            '-S', '.', '-B', 'build-release',
+            '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            '-DBUILD_SHARED_LIBS=ON', '-DGGML_NATIVE=OFF',
+            '-DGGML_BACKEND_DL=OFF', '-DGGML_CPU_ALL_VARIANTS=OFF',
+            '-DGGML_OPENMP=OFF', '-DGGML_BLAS=OFF',
+            '-DGGML_CUDA=OFF', '-DGGML_VULKAN=OFF',
+            '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_AVX512=OFF',
+            '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DQWEN_SHARED=ON'
+          )
+          if ($env:CUDA_VERSION) {
+            $flags += @('-DGGML_CUDA=ON', "-DCMAKE_CUDA_ARCHITECTURES=$env:ARCHITECTURES",
+              "-DCUDAToolkit_ROOT=$env:CUDA_PATH", "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe")
+            & "$env:CUDA_PATH/bin/nvcc.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw 'nvcc unavailable' }
+          }
+          if ($env:BACKEND -eq 'vulkan') { $flags += '-DGGML_VULKAN=ON' }
+          & cmake @flags
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          & cmake --build build-release --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+
+      - name: Stage and verify Windows runtime
+        shell: pwsh
+        env:
+          BACKEND: ${{ matrix.backend }}
+          CUDA_VERSION: ${{ matrix.cuda }}
+          ARCHITECTURES: ${{ matrix.architectures }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $PWD 'package'
+          New-Item -ItemType Directory -Force $stage, 'release-assets' | Out-Null
+          $files = @(Get-ChildItem build-release -Recurse -File | Where-Object {
+            $_.DirectoryName -match '[\\/]Release($|[\\/])' -and
+            ($_.Name -match '^(tts-server|qwen-tts|qwen-codec|quantize|test-abi-c)\.exe$' -or
+             $_.Name -match '^(ggml.*|qwen|libqwen|httplib)\.dll$')
+          })
+          foreach ($f in $files) {
+            $dest = Join-Path $stage $f.Name
+            if (Test-Path $dest) {
+              if ((Get-FileHash $dest).Hash -ne (Get-FileHash $f.FullName).Hash) { throw "Conflicting output: $($f.Name)" }
+            } else { Copy-Item $f.FullName $dest }
+          }
+          foreach ($exe in @('tts-server.exe','qwen-tts.exe','qwen-codec.exe')) {
+            if (!(Test-Path (Join-Path $stage $exe))) { throw "Required output missing: $exe" }
+          }
+          if ($env:CUDA_VERSION) {
+            # Restrict distribution to permitted CUDA runtime DLLs.
+            $cudaDlls = @(Get-ChildItem "$env:CUDA_PATH/bin" -Recurse -File | Where-Object {
+              $_.Name -match '^(cudart64_.*|cublas64_.*|cublasLt64_.*|nvrtc64_.*|nvrtc-builtins64_.*|nvJitLink_.*)\.dll$'
+            })
+            foreach ($f in $cudaDlls) { Copy-Item $f.FullName (Join-Path $stage $f.Name) -Force }
+            foreach ($prefix in @('cudart64_', 'cublas64_', 'cublasLt64_')) {
+              if (!(Get-ChildItem $stage -Filter "$prefix*.dll")) { throw "Missing CUDA DLL: $prefix" }
+            }
+            Get-ChildItem $env:CUDA_PATH -File | Where-Object {
+              $_.Name -match '^(EULA|LICENSE)([._-].*)?$'
+            } | ForEach-Object { Copy-Item $_.FullName (Join-Path $stage ("NVIDIA-" + $_.Name)) }
+          }
+          Copy-Item LICENSE (Join-Path $stage 'LICENSE')
+          if (Test-Path ggml/LICENSE) { Copy-Item ggml/LICENSE (Join-Path $stage 'LICENSE-ggml.txt') }
+          foreach ($vendor in @('cpp-httplib','yyjson')) {
+            Get-ChildItem "vendor/$vendor" -File -Filter 'LICENSE*' | ForEach-Object {
+              Copy-Item $_.FullName (Join-Path $stage "LICENSE-$vendor.txt")
+            }
+          }
+          if (Test-Path src/qwen.h) { Copy-Item src/qwen.h $stage }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = Get-ChildItem "$vs/VC/Redist/MSVC" -Directory | Where-Object {
+            $_.Name -match '^\d+\.\d+\.\d+'
+          } | Sort-Object { [version]$_.Name } -Descending | ForEach-Object {
+            Get-ChildItem (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue
+          } | Select-Object -First 1
+          if (!$crt) { throw 'MSVC x64 redistributable CRT not found' }
+          Get-ChildItem $crt.FullName -File -Filter '*.dll' | Copy-Item -Destination $stage
+          @(
+            'qwentts.cpp and ggml: MIT; see bundled license files.',
+            'Vendored cpp-httplib and yyjson: see bundled license files.',
+            'NVIDIA CUDA runtime (CUDA builds): https://docs.nvidia.com/cuda/eula/',
+            'Microsoft Visual C++ Redistributable: Microsoft software license terms.',
+            'Vulkan builds require a compatible Vulkan driver/loader installed on the target.',
+            'No NVIDIA drivers, CUDA development tools or model weights are included.'
+          ) | Set-Content (Join-Path $stage 'THIRD_PARTY_NOTICES.txt') -Encoding utf8
+          $ggml = (& git -C ggml rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $ggml -notmatch '^[a-f0-9]{40}$') { throw 'GGML revision missing' }
+          [ordered]@{
+            sourceSha = $env:SOURCE_SHA
+            ggmlSha = $ggml
+            backend = $env:BACKEND
+            cudaToolkit = $env:CUDA_VERSION
+            cudaArchitectures = $env:ARCHITECTURES
+            releaseTag = $env:RELEASE_TAG
+            runner = 'windows-2022'
+            compiler = 'MSVC / Visual Studio 2022'
+            workflowSha = $env:GITHUB_WORKFLOW_SHA
+          } | ConvertTo-Json | Set-Content (Join-Path $stage 'BUILD-INFO.json') -Encoding utf8
+          if ($env:BACKEND -eq 'cpu' -and (Test-Path (Join-Path $stage 'test-abi-c.exe'))) {
+            & (Join-Path $stage 'test-abi-c.exe')
+            if ($LASTEXITCODE -ne 0) { throw 'C ABI smoke test failed' }
+          }
+          # GPU inference requires a separate machine. Validate the staged PE/DLL layout
+          # and CLI startup on the CPU runner; CUDA/Vulkan may require drivers.
+          if ($env:BACKEND -eq 'cpu') {
+            $help = & (Join-Path $stage 'tts-server.exe') --help 2>&1 | Out-String
+            if ($help -notmatch 'Usage:|--model') { throw "Server CLI failed: $help" }
+          }
+          Remove-Item (Join-Path $stage 'test-abi-c.exe') -ErrorAction SilentlyContinue
+          $asset = "qwentts-win-${env:BACKEND}-x64.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, (Join-Path $PWD "release-assets/$asset"), [IO.Compression.CompressionLevel]::Optimal, $false)
+          if ((Get-Item "release-assets/$asset").Length -ge 2GB) { throw 'Asset exceeds GitHub per-file limit' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qwentts-${{ matrix.backend }}-win-x64
+          path: release-assets/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [resolve, build]
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qwentts-*-win-x64
+          merge-multiple: true
+          path: assets
+      - name: Publish checksum-verified release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.resolve.outputs.source }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd assets
+          files=(qwentts-win-cpu-x64.zip qwentts-win-cuda12-x64.zip qwentts-win-cuda13-x64.zip qwentts-win-vulkan-x64.zip)
+          for f in "${files[@]}"; do
+            test -s "$f"
+            unzip -tq "$f"
+            unzip -p "$f" BUILD-INFO.json | jq -e --arg sha "$SOURCE" '.sourceSha == $sha'
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release create "$TAG" "${files[@]}" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE" \
+            --title "Windows x64 builds ($SOURCE)" \
+            --notes "Source: $SOURCE. Pinned recursive submodules. CPU (AVX2), CUDA 12.9.1, CUDA 13.2.0 and Vulkan. Models and GPU drivers separate. CI verifies compilation and CPU CLI startup; GPU inference requires hardware testing." \
+            --latest=false
