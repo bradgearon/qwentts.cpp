@@ -1,0 +1,37 @@
+name: Tag pinned Six Stars source
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/tag-pinned-source.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tag-pinned-six-stars-source
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PIN: a8a7716b530e49fed537c57711247c12fbbb903c
+      TAG: pinned-a8a7716
+    steps:
+      - name: Verify source and create lightweight tag without moving an existing ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          actual="$(gh api "repos/$repo/git/commits/$PIN" --jq .sha)"
+          test "$actual" = "$PIN"
+          if ! gh api --method POST "repos/$repo/git/refs" \
+            -f "ref=refs/tags/$TAG" -f "sha=$PIN" >/dev/null; then
+            echo "Checking whether the tag already exists..."
+          fi
+          tagged="$(gh api "repos/$repo/git/ref/tags/$TAG" --jq .object.sha)"
+          test "$tagged" = "$PIN"
+          echo "Verified refs/tags/$TAG -> $PIN"
