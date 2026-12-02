@@ -4,7 +4,7 @@ This fork leaves the upstream engine source unchanged. The Windows build workflo
 
 1. Open [Actions → Publish Windows binaries](https://github.com/bradgearon/qwentts.cpp/actions/workflows/windows-release.yml). If GitHub has disabled workflows on the fork, enable them.
 2. Select **Run workflow** on the default branch (master).
-3. Leave source_sha blank to build the selected branch's current commit, or enter the full 40-character Git commit SHA-1 of the source you want. The source commit must be available in the fork (sync upstream first if necessary).
+3. The default source_sha is the Six Stars pin, a8a7716b530e49fed537c57711247c12fbbb903c (also used if the input is blank). Enter another full 40-character Git commit SHA-1 to override it. The source commit must be available in the fork (sync upstream first if necessary).
 4. Leave publish checked to create a GitHub release automatically, or uncheck it for test artifacts only.
 
 CLI equivalent:
@@ -31,3 +31,5 @@ The tag points at the source commit, not the workflow commit. This avoids moving
 Download the desired ZIP from Releases, verify its SHA-256, and extract it. Six Stars requires the CUDA variant and consumes the exact release tag, asset size and checksum in its runtime download manifest. GPU drivers and model weights are installed separately. CI tests compilation, archive layout and CPU startup; CUDA/Vulkan inference must be verified on a GPU-equipped Windows machine before shipping to customers.
 
 See the upstream LICENSE, the bundled dependency notices, and NVIDIA's CUDA redistribution terms (https://docs.nvidia.com/cuda/eula/).
+
+The source-only tag `pinned-a8a7716` is managed by [Tag pinned Six Stars source](https://github.com/bradgearon/qwentts.cpp/actions/workflows/tag-pinned-source.yml). It creates or verifies the tag at the exact source commit without moving an existing tag. This tag is separate from the binary release tags created by the build workflow.
