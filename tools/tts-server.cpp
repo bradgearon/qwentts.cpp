@@ -4,6 +4,9 @@
 // file only wires the qt_* ABI into the generic adapter.
 
 #include "tts-server.h"
+#ifdef _WIN32
+#include "roots-compiled-backend.h"
+#endif
 
 #include "backend.h"
 #include "qwen.h"
@@ -47,6 +50,9 @@ static void print_usage(const char * prog) {
             "  --model <gguf>          Talker LM GGUF (qwen-talker-*.gguf)\n"
             "  --codec <gguf>          Codec GGUF (qwen-tokenizer-*.gguf)\n\n"
             "Optional:\n"
+            "  --backend ggml         Select standard GGML (default; must be first)\n"
+            "  --backend roots        Select compiled Roots inference (Windows; must be first)\n"
+            "                         See --backend roots --help\n"
             "  --device <name>         Compute device: CUDA0, Vulkan0, MTL0, CPU...\n"
             "                          (default: best available)\n"
             "  --alias <name>          Report this model id instead of the GGUF file name\n"
@@ -68,6 +74,20 @@ static std::string basename_of(const char * path) {
 }
 
 int main(int argc, char ** argv) {
+    // Select the inference implementation before creating any GGML context.
+    if (argc >= 2 && std::strcmp(argv[1], "--backend") == 0) {
+        if (argc < 3) { print_usage(argv[0]); return 1; }
+        if (std::strcmp(argv[2], "roots") == 0) {
+#ifdef _WIN32
+            return roots_compiled_backend::run();
+#else
+            std::fprintf(stderr, "Roots compiled backend currently requires Windows\n");
+            return 1;
+#endif
+        }
+        if (std::strcmp(argv[2], "ggml") != 0) { print_usage(argv[0]); return 1; }
+        argv[2] = argv[0]; argv += 2; argc -= 2;
+    }
     const char *  talker_path = NULL;
     const char *  codec_path  = NULL;
     const char *  device      = NULL;

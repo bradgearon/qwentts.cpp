@@ -188,6 +188,10 @@ link_ggml_backends(qwen-tts)
 # Always built : it is part of the project, not an optional add-on.
 add_executable(tts-server tools/tts-server.cpp)
 target_link_libraries(tts-server PRIVATE qwen-core httplib yyjson)
+if(WIN32)
+    target_compile_definitions(tts-server PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(tts-server PRIVATE shell32)
+endif()
 link_ggml_backends(tts-server)
 
 # test-abi-c : pure C99 smoke test that locks in the public ABI contract.

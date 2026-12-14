@@ -35,6 +35,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -85,6 +86,7 @@ using tts_sink = std::function<bool(const float * samples, int n_samples)>;
 
 // Adapter implemented by each project tool.
 struct tts_backend {
+    std::function<bool()>    healthy; // optional inference readiness callback
     std::string              model_id;  // reported by GET /v1/models
     std::vector<std::string> voices;    // reported by GET /v1/audio/voices, may be empty
     // Run synthesis. When the request streams, the adapter routes the ABI
@@ -104,6 +106,7 @@ struct tts_backend {
 struct server_config {
     std::string host = "127.0.0.1";
     int         port = 8080;
+    bool local_private_backend = false;
 };
 
 // Concurrency lives behind the ABI: qt_synthesize is thread safe and
@@ -581,8 +584,10 @@ static void tts_handle_health(const httplib::Request &, httplib::Response & res)
 }
 
 static int tts_server_run(const tts_backend & be, const server_config & cfg) {
+    if (cfg.local_private_backend && cfg.host != "127.0.0.1") return 1;
     httplib::Server svr;
     g_svr = &svr;
+    struct clear_server { ~clear_server() { g_svr = nullptr; } } clear;
 
     // per-operation socket idle timeouts. read is small (text in), write is
     // generous to cover a long streamed utterance without tripping on a slow
@@ -592,7 +597,7 @@ static int tts_server_run(const tts_backend & be, const server_config & cfg) {
 
     // reject oversized bodies. text plus an optional reference clip stays
     // well under this.
-    svr.set_payload_max_length(32 * 1024 * 1024);
+    svr.set_payload_max_length(cfg.local_private_backend ? 16384 : 32 * 1024 * 1024);
 
     // Nagle coalescing holds small packets back for tens of ms ; streamed
     // PCM chunks must leave the socket the moment they are written.
@@ -611,17 +616,51 @@ static int tts_server_run(const tts_backend & be, const server_config & cfg) {
 #endif
     });
 
-    // permissive CORS so a browser client can call the API directly.
-    svr.set_default_headers({
-        { "Access-Control-Allow-Origin", "*" }
-    });
-    svr.Options("/.*", [](const httplib::Request &, httplib::Response & res) {
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type");
-    });
+    if (cfg.local_private_backend) {
+        // A locally cloned voice is private; reject cross-origin requests and DNS rebinding.
+        svr.set_pre_routing_handler([](const httplib::Request & req, httplib::Response & res) {
+            const auto header = req.get_header_value("Host");
+            const auto host = header.substr(0, header.find(':'));
+            if (req.has_header("Origin") || (host != "localhost" && host != "127.0.0.1")) {
+                tts_json_error(res, 403, "invalid_request_error", "local native clients only");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            return httplib::Server::HandlerResponse::Unhandled;
+        });
+    } else {
+        // permissive CORS so a browser client can call the API directly.
+        svr.set_default_headers({
+            { "Access-Control-Allow-Origin", "*" }
+        });
+        svr.Options("/.*", [](const httplib::Request &, httplib::Response & res) {
+            res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+            res.set_header("Access-Control-Allow-Headers", "Content-Type");
+        });
+    }
 
     svr.Post("/v1/audio/speech",
-             [&be](const httplib::Request & req, httplib::Response & res) { tts_handle_speech(be, req, res); });
+             [&be, &cfg](const httplib::Request & req, httplib::Response & res) {
+                 if (cfg.local_private_backend) {
+                     yyjson_doc * doc = yyjson_read(req.body.data(), req.body.size(), 0);
+                     if (!doc) { tts_json_error(res, 400, "invalid_request_error", "invalid JSON"); return; }
+                     yyjson_val * root = yyjson_doc_get_root(doc);
+                     bool valid = yyjson_is_obj(root);
+                     if (valid) {
+                         auto * model = yyjson_obj_get(root, "model");
+                         valid = !model || (yyjson_is_str(model) &&
+                             std::string(yyjson_get_str(model), yyjson_get_len(model)) == be.model_id);
+                         for (const char * field : {"input", "voice", "language", "instructions", "response_format"}) {
+                             if (auto * v = yyjson_obj_get(root, field)) {
+                                 valid = valid && yyjson_is_str(v) && std::strlen(yyjson_get_str(v)) == yyjson_get_len(v);
+                             }
+                         }
+                         if (auto * speed = yyjson_obj_get(root, "speed")) valid = valid && yyjson_is_num(speed);
+                     }
+                     yyjson_doc_free(doc);
+                     if (!valid) { tts_json_error(res, 400, "invalid_request_error", "unknown model or invalid request"); return; }
+                 }
+                 tts_handle_speech(be, req, res);
+             });
     svr.Get("/v1/models",
             [&be](const httplib::Request & req, httplib::Response & res) { tts_handle_models(be, req, res); });
     svr.Get("/v1/audio/voices",
@@ -630,7 +669,10 @@ static int tts_server_run(const tts_backend & be, const server_config & cfg) {
              [&be](const httplib::Request & req, httplib::Response & res) { tts_handle_voice_register(be, req, res); });
     svr.Delete(R"(/v1/audio/voices/(.+))",
                [&be](const httplib::Request & req, httplib::Response & res) { tts_handle_voice_delete(be, req, res); });
-    svr.Get("/health", tts_handle_health);
+    svr.Get("/health", [&be](const httplib::Request & req, httplib::Response & res) {
+        if (be.healthy && !be.healthy()) tts_json_error(res, 503, "server_error", "audio engine unavailable");
+        else tts_handle_health(req, res);
+    });
 
     signal(SIGINT, tts_on_signal);
     signal(SIGTERM, tts_on_signal);
