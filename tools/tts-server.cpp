@@ -8,6 +8,31 @@
 #include "roots-compiled-backend.h"
 #endif
 
+#if defined(QWEN_ROOTS_TRANSPORT_ONLY)
+// The shared HTTP/audio headers only require the log function, not qwen-core.
+void qt_log(enum qt_log_level, const char * fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', stderr);
+}
+
+int main(int argc, char ** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--backend") == 0 &&
+        std::strcmp(argv[2], "roots") == 0) {
+        return roots_compiled_backend::run();
+    }
+    if (argc == 2 && (std::strcmp(argv[1], "--help") == 0 ||
+                      std::strcmp(argv[1], "-h") == 0)) {
+        std::puts("tts-server (Roots transport-only; no GGML or CUDA linked)");
+        std::puts("Usage: tts-server --backend roots --help");
+        return 0;
+    }
+    std::fprintf(stderr, "This transport-only build requires --backend roots; use the full build for GGML inference.\n");
+    return 1;
+}
+#else
 #include "backend.h"
 #include "qwen.h"
 #include "rvq-file.h"
@@ -356,3 +381,5 @@ int main(int argc, char ** argv) {
     qt_free(q);
     return rc;
 }
+
+#endif // QWEN_ROOTS_TRANSPORT_ONLY

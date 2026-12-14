@@ -37,6 +37,35 @@ endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
+# cpp-httplib (HTTP server library, no SSL, behind reverse proxy in prod).
+# Used by tts-server.
+add_subdirectory(vendor/cpp-httplib)
+
+# yyjson (MIT, fast JSON parser/writer). Used by tts-server.
+add_library(yyjson STATIC vendor/yyjson/yyjson.c)
+target_include_directories(yyjson PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/yyjson)
+if(MSVC)
+    target_compile_options(yyjson PRIVATE /W0)
+else()
+    target_compile_options(yyjson PRIVATE -w)
+endif()
+
+# The same standard OpenAI HTTP server without a linked inference engine.
+# Return before even discovering CUDA or adding the ggml source directory.
+option(QWEN_ROOTS_TRANSPORT_ONLY "Build tts-server with only the Roots inference adapter" OFF)
+if(QWEN_ROOTS_TRANSPORT_ONLY)
+    if(NOT WIN32)
+        message(FATAL_ERROR "The current Roots RQA1 adapter requires Windows")
+    endif()
+    add_executable(tts-server tools/tts-server.cpp)
+    target_include_directories(tts-server PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(tts-server PRIVATE
+        QWEN_STATIC QWEN_ROOTS_TRANSPORT_ONLY=1 NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(tts-server PRIVATE httplib yyjson Threads::Threads ws2_32 shell32)
+    message(STATUS "Qwen transport-only: no ggml, CUDA, Vulkan or qwen-core targets")
+    return()
+endif()
+
 # Audio tokenizer tensor names can exceed default GGML_MAX_NAME of 64
 add_compile_definitions(GGML_MAX_NAME=128)
 
@@ -76,19 +105,6 @@ if(NOT DEFINED GGML_CUDA_GRAPHS)
 endif()
 set(GGML_SOURCE_DIR "${CMAKE_SOURCE_DIR}/ggml" CACHE PATH "ggml source tree")
 add_subdirectory(${GGML_SOURCE_DIR} ggml)
-
-# cpp-httplib (HTTP server library, no SSL, behind reverse proxy in prod).
-# Used by tts-server.
-add_subdirectory(vendor/cpp-httplib)
-
-# yyjson (MIT, fast JSON parser/writer). Used by tts-server.
-add_library(yyjson STATIC vendor/yyjson/yyjson.c)
-target_include_directories(yyjson PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/yyjson)
-if(MSVC)
-    target_compile_options(yyjson PRIVATE /W0)
-else()
-    target_compile_options(yyjson PRIVATE -w)
-endif()
 
 # Shared compile options and ggml linkage
 macro(link_ggml_backends target)
